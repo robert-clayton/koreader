@@ -26,7 +26,6 @@ local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
 local UIManager = require("ui/uimanager")
 local FFIUtil = require("ffi/util")
-local logger = require("logger")
 local Screen = require("device").screen
 local Menu = require("ui/widget/menu")
 local getMenuText = Menu.getMenuText
@@ -111,8 +110,11 @@ function KavitaMosaicItem:update()
     -- that is already on disk; uncached ones are flagged pending and fetched
     -- by a background subprocess (see _startCoverLoading).
     local cover_url = it and (it.thumbnail or it.image)
-    local cover_file = cover_url and self.menu.cover_cache
-        and self.menu.cover_cache:cachedFile(cover_url)
+    local cover_file = self._cover_path
+    if not cover_file and cover_url and self.menu.cover_cache then
+        cover_file = self.menu.cover_cache:cachedFile(cover_url)
+        if cover_file then self._cover_path = cover_file end -- cache to avoid re-stat storms
+    end
     if cover_file then
         self.cover_pending = false
         local image = ImageWidget:new{
@@ -120,6 +122,7 @@ function KavitaMosaicItem:update()
             width = dimen.w - 2 * border_size,
             height = dimen.h - 2 * border_size,
             scale_factor = 0, -- fit within, keep aspect
+            file_do_cache = false, -- don't pin the full-res source in the shared 8 MiB ImageCache
         }
         widget = CenterContainer:new{
             dimen = dimen,
@@ -246,6 +249,13 @@ function KavitaMosaic:updateItems(select_number, no_recalculate_dimen)
     if self._cover_update_action then
         UIManager:unschedule(self._cover_update_action)
         self._cover_update_action = nil
+    end
+    -- Pace GC on the low-RAM e-ink device (covers are heavy); deferred so it
+    -- doesn't stall the draw.
+    KavitaMosaic._gc_counter = (KavitaMosaic._gc_counter or 0) + 1
+    if KavitaMosaic._gc_counter >= 8 then
+        KavitaMosaic._gc_counter = 0
+        UIManager:scheduleIn(0.2, function() collectgarbage(); collectgarbage() end)
     end
     if not no_recalculate_dimen then
         self:_recalculateDimen()
