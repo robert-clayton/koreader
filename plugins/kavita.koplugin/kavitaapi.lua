@@ -3,16 +3,19 @@ KavitaApi: thin OPDS client for a Kavita server.
 
 Fetches OPDS feeds over HTTP(S) and normalizes Atom entries into a flat item
 list the browser can render. Reuses KOReader's OPDS XML parser (opdsparser,
-shipped with the stock opds plugin) lazily, so we don't depend on its load
-order. Cover/thumbnail/PSE link rels mirror the stock OPDS browser.
+shipped with the stock opds plugin) lazily and defensively. Cover/thumbnail/PSE
+link rels mirror the stock OPDS browser.
 --]]
 
+local KavitaUtil = require("kavitautil")
 local http = require("socket.http")
 local ltn12 = require("ltn12")
 local socket = require("socket")
 local socketutil = require("socketutil")
 local url = require("socket.url")
 local logger = require("logger")
+local _ = require("gettext")
+local T = require("ffi/util").template
 
 local KavitaApi = {
     catalog_type    = "application/atom%+xml",
@@ -41,43 +44,61 @@ function KavitaApi.new(o)
     return setmetatable(o, KavitaApi)
 end
 
--- Raw GET. Returns body string on 200, or nil, err.
-function KavitaApi:fetch(item_url, headers_only)
+-- Raw GET. Returns body string on 200, or nil, friendly_error.
+function KavitaApi:fetch(item_url)
     local sink = {}
     socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
-    local request = {
+    local code, headers, status = socket.skip(1, http.request{
         url     = item_url,
-        method  = headers_only and "HEAD" or "GET",
+        method  = "GET",
         headers = { ["Accept-Encoding"] = "identity" },
         sink    = ltn12.sink.table(sink),
-    }
-    local code, headers, status = socket.skip(1, http.request(request))
+    })
     socketutil:reset_timeout()
-    if headers_only then return headers end
+
     if code == 200 then
         local body = table.concat(sink)
         if body ~= "" then return body end
-        return nil, "empty response"
+        return nil, _("Empty response from the server.")
     end
-    logger.warn("KavitaApi: fetch failed", item_url, code, status)
-    return nil, status or code or "request failed"
+
+    -- Redirects: socket.http can't follow http→https (no TLS), and a permanent
+    -- move or an https→http downgrade should be surfaced clearly.
+    if code == 301 then
+        return nil, _("The catalog moved permanently. Please update the server URL.")
+    elseif code == 302 and headers and headers.location
+            and tostring(item_url):match("^https") and tostring(headers.location):match("^http[^s]") then
+        return nil, _("The server attempted an insecure HTTPS→HTTP redirect.")
+    end
+
+    local by_code = {
+        ["401"] = _("Authentication failed — check the API key in the URL."),
+        ["403"] = _("Access denied — check the API key."),
+        ["404"] = _("Catalog not found."),
+        ["406"] = _("Server refuses to serve uncompressed content."),
+    }
+    -- Redacted: the URL contains the API key; never log it raw.
+    logger.warn("KavitaApi: fetch failed", KavitaUtil.redact(item_url), tostring(code), tostring(status))
+    return nil, by_code[tostring(code)] or T(_("Server error (%1)."), tostring(status or code or "?"))
 end
 
 function KavitaApi:getCatalog(item_url)
     local xml, err = self:fetch(item_url)
     if not xml then return nil, err end
-    local OPDSParser = require("opdsparser") -- lazy: stock opds plugin dir is on path by runtime
+    -- opdsparser ships inside the stock opds plugin; guard the require so a
+    -- disabled OPDS plugin degrades gracefully instead of crashing on launch.
+    local ok_req, OPDSParser = pcall(require, "opdsparser")
+    if not ok_req or not OPDSParser then
+        return nil, _("The built-in OPDS plugin must be enabled for Kavita to work.")
+    end
     local ok, catalog = pcall(function() return OPDSParser:parse(xml) end)
     if not ok or not catalog then
-        logger.warn("KavitaApi: parse error", catalog)
-        return nil, "could not parse feed"
+        return nil, _("Could not parse the Kavita feed.")
     end
     return catalog
 end
 
 -- Normalize a parsed catalog into { items = {...}, title, next_url }.
--- Each item: { title, author, text, summary, is_nav, nav_url,
---              image, thumbnail, acquisitions = {...}, pse = {...} }
 function KavitaApi:itemsFromCatalog(catalog, item_url)
     local result = { items = {}, title = nil, next_url = nil }
     if not catalog then return result end
@@ -87,17 +108,17 @@ function KavitaApi:itemsFromCatalog(catalog, item_url)
     if type(feed.title) == "string" then result.title = feed.title end
 
     if feed.link then
-        for _, link in ipairs(feed.link) do
+        for _i, link in ipairs(feed.link) do
             if link.rel == "next" and link.href then
                 result.next_url = abs(link.href)
             end
         end
     end
 
-    for _, entry in ipairs(feed.entry or {}) do
+    for _e, entry in ipairs(feed.entry or {}) do
         local item = { acquisitions = {} }
         if entry.link then
-            for _, link in ipairs(entry.link) do
+            for _l, link in ipairs(entry.link) do
                 local href = abs(link.href)
                 if link.type and link.type:find(self.catalog_type)
                         and (not link.rel or self.catalog_rel[link.rel]) then
@@ -114,8 +135,14 @@ function KavitaApi:itemsFromCatalog(catalog, item_url)
                                 elseif k:sub(-9) == ":lastRead" then last_read = tonumber(v) end
                             end
                         end
-                        item.pse = { href = href, count = count,
-                                     last_read = last_read and last_read > 0 and last_read or nil }
+                        -- Only a usable stream: real href + positive page count.
+                        if href and count and count > 0 then
+                            item.pse = {
+                                href = href,
+                                count = count,
+                                last_read = (last_read and last_read > 0) and last_read or nil,
+                            }
+                        end
                     elseif self.thumbnail_rel[link.rel] then
                         item.thumbnail = href
                     elseif self.image_rel[link.rel] then
@@ -125,27 +152,24 @@ function KavitaApi:itemsFromCatalog(catalog, item_url)
             end
         end
 
-        local title = "Unknown"
+        local title = _("Unknown")
         if type(entry.title) == "string" then
             title = entry.title
-        elseif type(entry.title) == "table" and entry.title.div then
+        elseif type(entry.title) == "table" and type(entry.title.div) == "string" then
             title = entry.title.div
         end
         item.title = title
 
         local author
-        if type(entry.author) == "table" and entry.author.name then
+        if type(entry.author) == "table" and type(entry.author.name) == "string" then
             author = entry.author.name
-            if type(author) == "table" then
-                author = #author > 0 and table.concat(author, ", ") or nil
-            end
         end
         item.author = author
-        item.text = author and (title .. " — " .. author) or title
+        item.text = (author and author ~= "") and (title .. " — " .. author) or title
         item.summary = entry.content or entry.summary
 
         -- A navigation entry (library/series/folder) has a subsection link and
-        -- no way to actually acquire/stream content directly.
+        -- nothing to acquire/stream directly.
         item.is_nav = item.nav_url ~= nil and #item.acquisitions == 0 and item.pse == nil
         table.insert(result.items, item)
     end
